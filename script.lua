@@ -59,7 +59,7 @@ if not WindUI then
 	return
 end
 
---// Safe Game Controller References (observed from JujutsuBeatdown Main.rbxl)
+--// Safe Game Controller References (verified from JujutsuBeatdown Main.rbxl)
 local function tryRequire(instance)
 	if not instance or not instance:IsA("ModuleScript") then
 		return nil
@@ -88,25 +88,29 @@ local GameRefs = {
 	CooldownController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Cooldown", "CooldownController")),
 	HotbarController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Hotbar", "HotbarController")),
 	StateController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "State", "StateController")),
+	Replication = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Character", "Replication")),
 	StateEnum = tryRequire(findPath(ReplicatedStorage, "Shared", "Enums", "State", "StateEnum")),
 	TransparencyUtility = tryRequire(findPath(ReplicatedStorage, "Shared", "Utility", "TransparencyUtility")),
 	CharacterPacket = tryRequire(findPath(ReplicatedStorage, "Shared", "Network", "CharacterPacket")),
 	ReplicatorData = tryRequire(findPath(ReplicatedStorage, "Shared", "Data", "ReplicatorData")),
 	TojiAnimData = tryRequire(findPath(ReplicatedStorage, "Shared", "Data", "AnimationData", "Toji")),
+	TojiAwakenAnimData = tryRequire(findPath(ReplicatedStorage, "Shared", "Data", "AnimationData", "Awakening", "Toji")),
 	IsohSpinData = tryRequire(findPath(ReplicatedStorage, "Shared", "Data", "Ability", "Toji", "AwakenSkills", "IsohSpin")),
 }
 
 local ISOH_SPIN_ABILITY = "IsohSpin"
 local ISOH_SPIN_CE_CD = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.HotbarSettings and GameRefs.IsohSpinData.HotbarSettings.CECDName) or "Inverted Spear"
 local ISOH_SPIN_ANIM_ID = tostring((GameRefs.TojiAnimData and GameRefs.TojiAnimData.IsohSpin) or 137566435562830)
+local VICTIM_CHAIN_ANIM_ID = tostring((GameRefs.TojiAwakenAnimData and GameRefs.TojiAwakenAnimData.VictimIsohChain) or 135321912171685)
 local ISOH_SPIN_DURATION = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.SpinDuration) or 4.13
 local ISOH_SPIN_ANIM_LEN = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.Animations and GameRefs.IsohSpinData.Animations.Spin and GameRefs.IsohSpinData.Animations.Spin.Length) or 6.2
 local ISOH_SPIN_COOLDOWN = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.MoveCooldown) or 21
 local CLIENT_REP_RATE = (GameRefs.ReplicatorData and GameRefs.ReplicatorData.ClientReplicationRate) or 0.05
 
-local MAP_SAFE_RADIUS = 5000
-local FAR_OFFSET_XZ = 35000
+-- Compact void drop just outside the playable map edges (map X:[-561..739], Z:[-877..515], Y:[-540..295])
+local VOID_JUMP_XZ = Vector2.new(1200, 900)
 local DEFAULT_SAFE_SPAWN = CFrame.new(46, -85, -173)
+local RENDER_RESTORE_STEP = "HeavenboundTojiInvisRestore"
 
 --// State
 local state = {
@@ -125,10 +129,17 @@ local state = {
 	charConnections = {},
 	invisData = {
 		active = false,
+		desynced = false,
+		savedCFrame = nil,
+		savedLinearVel = nil,
+		savedAngularVel = nil,
+		hiddenAnchor = nil,
 		records = {},
 		enabledRecords = {},
 		humanoidProps = nil,
 		connections = {},
+		renderBound = false,
+		preSimConn = nil,
 	},
 }
 
@@ -164,25 +175,36 @@ end
 --// Position & Anti-Void Helpers
 local function getDestroyHeight()
 	local y = Workspace.FallenPartsDestroyHeight
-	if y ~= y then -- NaN guard when FallenPartsDestroyHeight is disabled
+	if y ~= y then
 		return -500
 	end
 	return y
 end
 
-local function getFarVoidCFrame()
+local function getHiddenRepY()
 	local destroyY = getDestroyHeight()
-	-- Keep at least +600 studs above FallenPartsDestroyHeight while far off-map with no floor beneath
-	local safeFarY = math.max(destroyY + 600, -1200)
-	return CFrame.new(FAR_OFFSET_XZ, safeFarY, FAR_OFFSET_XZ)
+	-- Place hidden server character safely below deepest map geometry (~-540) and well above void (-2000)
+	if destroyY <= -1200 then
+		return -850
+	end
+	return math.max(destroyY + 350, 1500)
+end
+
+local function getVoidFinisherCFrame()
+	local destroyY = getDestroyHeight()
+	local targetY = (destroyY <= -1200) and -750 or math.max(destroyY + 350, -350)
+	return CFrame.new(VOID_JUMP_XZ.X, targetY, VOID_JUMP_XZ.Y)
 end
 
 local function isSafeMapPosition(pos)
 	local destroyY = getDestroyHeight()
-	if pos.Y <= destroyY + 140 then
+	if pos.Y <= destroyY + 140 or pos.Y < -580 then
 		return false
 	end
-	if Vector3.new(pos.X, 0, pos.Z).Magnitude > MAP_SAFE_RADIUS then
+	if (Vector2.new(pos.X, pos.Z) - VOID_JUMP_XZ).Magnitude < 250 then
+		return false
+	end
+	if Vector3.new(pos.X, 0, pos.Z).Magnitude > 2200 then
 		return false
 	end
 	return true
@@ -213,7 +235,26 @@ local function getCharacterParts(character)
 	return character, humanoid, root
 end
 
+local function restoreDesyncedRoot()
+	local invis = state.invisData
+	if not invis.desynced or not invis.savedCFrame then
+		return
+	end
+	local _, _, root = getCharacterParts()
+	if root and root.Parent then
+		root.CFrame = invis.savedCFrame
+		if invis.savedLinearVel then
+			root.AssemblyLinearVelocity = invis.savedLinearVel
+		end
+		if invis.savedAngularVel then
+			root.AssemblyAngularVelocity = invis.savedAngularVel
+		end
+	end
+	invis.desynced = false
+end
+
 local function getSafeReturnCFrame()
+	restoreDesyncedRoot()
 	if state.lastSafeMapCFrame and isSafeMapPosition(state.lastSafeMapCFrame.Position) then
 		return state.lastSafeMapCFrame
 	end
@@ -236,9 +277,9 @@ local function zeroRootMotion(root)
 	end
 end
 
-local function flushClientReplicator(rootCFrame)
+local function flushClientReplicator(rootCFrame, forceFlush)
 	local now = os.clock()
-	if now - state.lastRepFlushClock < CLIENT_REP_RATE then
+	if not forceFlush and (now - state.lastRepFlushClock < CLIENT_REP_RATE) then
 		return
 	end
 	state.lastRepFlushClock = now
@@ -263,16 +304,89 @@ local function flushClientReplicator(rootCFrame)
 	end
 end
 
-local function teleportRoot(character, root, targetCFrame)
+local function teleportRoot(character, root, targetCFrame, forceFlush)
 	zeroRootMotion(root)
 	root.CFrame = targetCFrame
 	if character.PrimaryPart == root then
 		character:PivotTo(targetCFrame)
 	end
-	flushClientReplicator(targetCFrame)
+	flushClientReplicator(targetCFrame, forceFlush)
 end
 
---// Invisibility System (Hides all parts, accessories, weapons, VFX & player overhead names)
+--// True FE Invisibility (Server-Replicated Position Desync + Full Local Model/Name Hide)
+local function ensureHiddenAnchor()
+	local invis = state.invisData
+	if invis.hiddenAnchor and invis.hiddenAnchor.Parent then
+		return invis.hiddenAnchor
+	end
+	local anchor = Instance.new("Part")
+	anchor.Name = "HeavenboundHiddenAnchor"
+	anchor.Size = Vector3.new(1, 1, 1)
+	anchor.Anchored = true
+	anchor.CanCollide = false
+	anchor.CanTouch = false
+	anchor.CanQuery = false
+	anchor.Transparency = 1
+	anchor.CFrame = CFrame.new(0, getHiddenRepY(), 0)
+	anchor.Parent = Workspace.CurrentCamera or ReplicatedStorage
+	invis.hiddenAnchor = anchor
+	return anchor
+end
+
+local function destroyHiddenAnchor()
+	local invis = state.invisData
+	if invis.hiddenAnchor then
+		pcall(function()
+			invis.hiddenAnchor:Destroy()
+		end)
+		invis.hiddenAnchor = nil
+	end
+end
+
+local function setReplicationRoot(part)
+	if GameRefs.Replication and type(GameRefs.Replication.SetCharacterRoot) == "function" then
+		pcall(function()
+			GameRefs.Replication.SetCharacterRoot(part)
+		end)
+	end
+end
+
+local function bindRenderRestore()
+	local invis = state.invisData
+	if not invis.renderBound then
+		invis.renderBound = true
+		RunService:BindToRenderStep(RENDER_RESTORE_STEP, Enum.RenderPriority.First.Value, function()
+			if state.invisData.active and not state.isRunningSequence and not state.inFarHold then
+				restoreDesyncedRoot()
+			end
+		end)
+	end
+	if not invis.preSimConn then
+		-- Restore before every physics step so 30fps/multi-step mobile never simulates underground
+		invis.preSimConn = RunService.PreSimulation:Connect(function()
+			if state.invisData.active and not state.isRunningSequence and not state.inFarHold then
+				restoreDesyncedRoot()
+			end
+		end)
+	end
+end
+
+local function unbindRenderRestore()
+	local invis = state.invisData
+	if invis.renderBound then
+		invis.renderBound = false
+		pcall(function()
+			RunService:UnbindFromRenderStep(RENDER_RESTORE_STEP)
+		end)
+	end
+	if invis.preSimConn then
+		pcall(function()
+			invis.preSimConn:Disconnect()
+		end)
+		invis.preSimConn = nil
+	end
+end
+
 local function hideDescendant(inst, invis)
 	if inst:IsA("BasePart") or inst:IsA("Decal") or inst:IsA("Texture") then
 		if not invis.records[inst] then
@@ -310,10 +424,22 @@ end
 
 local function clearInvisibilityEffects(restoreInstances)
 	local invis = state.invisData
+	restoreDesyncedRoot()
 	invis.active = false
+	invis.savedCFrame = nil
+	invis.savedLinearVel = nil
+	invis.savedAngularVel = nil
+	unbindRenderRestore()
 	clearConns(invis.connections)
 
-	local character = LocalPlayer.Character
+	local character, _, root = getCharacterParts()
+	if root then
+		setReplicationRoot(root)
+	end
+	if restoreInstances then
+		destroyHiddenAnchor()
+	end
+
 	if GameRefs.TransparencyUtility and character then
 		pcall(function()
 			GameRefs.TransparencyUtility:DeactivateTransparency(character, "TojiFarmInvis")
@@ -358,6 +484,18 @@ local function applyInvisibilityToCharacter(character)
 	local invis = state.invisData
 	invis.active = true
 
+	local anchor = ensureHiddenAnchor()
+	local _, humanoid, root = getCharacterParts(character)
+	if root then
+		local pos = root.Position
+		anchor.CFrame = CFrame.new(pos.X, getHiddenRepY(), pos.Z)
+		if not state.isRunningSequence and not state.inFarHold then
+			setReplicationRoot(anchor)
+			flushClientReplicator(anchor.CFrame, true)
+		end
+	end
+	bindRenderRestore()
+
 	if GameRefs.TransparencyUtility then
 		pcall(function()
 			GameRefs.TransparencyUtility:ActivateTransparency(character, "TojiFarmInvis", {
@@ -368,7 +506,6 @@ local function applyInvisibilityToCharacter(character)
 		end)
 	end
 
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if humanoid then
 		invis.humanoidProps = {
 			humanoid = humanoid,
@@ -438,6 +575,13 @@ local function setInvisible(enabled, syncUI)
 	end
 end
 
+-- Restore real position right on input so manual attacks/skills read true surface position
+trackConn(state.connections, UserInputService.InputBegan:Connect(function()
+	if state.invisData.active and not state.isRunningSequence and not state.inFarHold then
+		restoreDesyncedRoot()
+	end
+end))
+
 --// Character / Ability Helpers
 local function isUsingHeavenbound()
 	local ac = GameRefs.AgentController
@@ -502,6 +646,19 @@ local function isIsohSpinTrack(track)
 	return string.find(anim.AnimationId, ISOH_SPIN_ANIM_ID, 1, true) ~= nil
 end
 
+local function isVictimCaughtInSpin(targetHumanoid)
+	if not targetHumanoid then
+		return false
+	end
+	for _, track in ipairs(targetHumanoid:GetPlayingAnimationTracks()) do
+		local anim = track.Animation
+		if anim and string.find(anim.AnimationId, VICTIM_CHAIN_ANIM_ID, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
 --// Live Server Player Target Gathering
 local function isValidTargetPlayer(player)
 	if player == LocalPlayer then
@@ -524,24 +681,29 @@ local function isValidTargetPlayer(player)
 	if pos.Y <= destroyY + 120 then
 		return false
 	end
-	if pos.Magnitude > 15000 then
+	if pos.Magnitude > 10000 then
 		return false
 	end
 	return true, root, hum
 end
 
-local function getLiveOtherPlayers(visitedSet)
-	local fresh = {}
-	local all = {}
+local function partitionLiveTargets(caughtSet)
+	local uncaught = {}
+	local caught = {}
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if isValidTargetPlayer(plr) then
-			table.insert(all, plr)
-			if visitedSet and not visitedSet[plr] then
-				table.insert(fresh, plr)
+		local ok, _, hum = isValidTargetPlayer(plr)
+		if ok then
+			if not caughtSet[plr] and isVictimCaughtInSpin(hum) then
+				caughtSet[plr] = true
+			end
+			if caughtSet[plr] then
+				table.insert(caught, plr)
+			else
+				table.insert(uncaught, plr)
 			end
 		end
 	end
-	return all, fresh
+	return uncaught, caught
 end
 
 --// Core HeavenlySpin Execution Sequence
@@ -549,6 +711,9 @@ local function runHeavenlySpinSequence(track)
 	if not state.tojiFarmEnabled or state.isRunningSequence or state.destroyed then
 		return
 	end
+
+	-- Pause idle underground desync before reading/teleporting real position
+	restoreDesyncedRoot()
 
 	local character, humanoid, root = getCharacterParts()
 	if not character or not humanoid or not root or humanoid.Health <= 0 then
@@ -559,10 +724,12 @@ local function runHeavenlySpinSequence(track)
 	state.runToken += 1
 	local myToken = state.runToken
 
-	-- Auto-enable Invisible if player forgot to enable it
+	-- Auto-enable Invisible if player forgot
 	if not state.invisibleEnabled then
 		setInvisible(true, true)
 	end
+	-- Replicate real root during active Spin so server hitbox registers every player
+	setReplicationRoot(root)
 
 	local returnCFrame = getSafeReturnCFrame()
 	local spinEnded = false
@@ -590,15 +757,13 @@ local function runHeavenlySpinSequence(track)
 		end))
 	end
 
-	-- Also keep listening for newly joined players immediately
 	local pendingNewPlayers = {}
 	trackConn(sequenceConns, Players.PlayerAdded:Connect(function(plr)
 		pendingNewPlayers[plr] = true
 	end))
 
-	local spinMaxWindow = math.max(ISOH_SPIN_DURATION + 0.15, 3.8)
+	local spinMaxWindow = math.max(ISOH_SPIN_DURATION + 0.15, 3.9)
 
-	-- Phase 1: Rapidly teleport to all other players during spin so everyone gets hit
 	local function canContinueSpin()
 		if state.destroyed or not state.tojiFarmEnabled or state.runToken ~= myToken then
 			return false
@@ -615,82 +780,114 @@ local function runHeavenlySpinSequence(track)
 		return true
 	end
 
-	local function dwellOnPlayer(targetPlayer, dwellDuration)
+	local function snapToPlayer(targetPlayer, maxDwell, stopOnCaught, caughtSet)
 		local dwellStart = os.clock()
-		while canContinueSpin() and (os.clock() - dwellStart) < dwellDuration do
-			local ok, targetRoot = isValidTargetPlayer(targetPlayer)
+		local firstSnap = true
+		while canContinueSpin() and (os.clock() - dwellStart) < maxDwell do
+			local ok, targetRoot, targetHum = isValidTargetPlayer(targetPlayer)
 			if not ok or not targetRoot then
 				break
 			end
-			local targetPos = targetRoot.Position
-			local snapCFrame = CFrame.new(targetPos + Vector3.new(0, 0.5, 0), targetPos)
-			teleportRoot(character, root, snapCFrame)
+			if isVictimCaughtInSpin(targetHum) then
+				caughtSet[targetPlayer] = true
+				if stopOnCaught and (os.clock() - dwellStart) >= 0.06 then
+					break
+				end
+			end
+			-- Slight velocity lead keeps target well within InitSpinRange (15 studs)
+			local leadPos = targetRoot.Position + targetRoot.AssemblyLinearVelocity * 0.04
+			local snapCFrame = CFrame.new(leadPos + Vector3.new(0, 0.35, 0), leadPos)
+			teleportRoot(character, root, snapCFrame, firstSnap)
+			firstSnap = false
 			RunService.Heartbeat:Wait()
 		end
 	end
 
-	while canContinueSpin() do
-		local visitedThisPass = {}
-		local targets = getLiveOtherPlayers()
+	-- Phase 1: Gather ALL live server players (prioritize uncaught players until everyone is caught)
+	local caughtSet = {}
+	local visitedAtLeastOnce = {}
 
-		if #targets == 0 then
+	while canContinueSpin() do
+		local uncaught, caught = partitionLiveTargets(caughtSet)
+
+		if #uncaught == 0 and #caught == 0 then
 			RunService.Heartbeat:Wait()
 		else
-			local dwell = math.clamp(3.3 / #targets, 0.055, 0.11)
-			for _, targetPlayer in ipairs(targets) do
-				if not canContinueSpin() then
-					break
+			-- Prioritize uncaught targets with full SpinInterval (0.1s) coverage + instant flush
+			if #uncaught > 0 then
+				local uncaughtDwell = math.clamp(2.4 / #uncaught, 0.10, 0.17)
+				for _, targetPlayer in ipairs(uncaught) do
+					if not canContinueSpin() then
+						break
+					end
+					visitedAtLeastOnce[targetPlayer] = true
+					pendingNewPlayers[targetPlayer] = nil
+					snapToPlayer(targetPlayer, uncaughtDwell, true, caughtSet)
 				end
-				visitedThisPass[targetPlayer] = true
-				pendingNewPlayers[targetPlayer] = nil
-				dwellOnPlayer(targetPlayer, dwell)
 			end
 
-			-- Catch any players who joined or respawned mid-pass before starting next pass
-			local _, newlyReady = getLiveOtherPlayers(visitedThisPass)
-			for _, newPlayer in ipairs(newlyReady) do
-				if not canContinueSpin() then
-					break
+			-- Keep already-caught targets swept tightly in the cluster
+			if #caught > 0 and canContinueSpin() then
+				local caughtDwell = math.clamp(1.2 / #caught, 0.055, 0.09)
+				for _, targetPlayer in ipairs(caught) do
+					if not canContinueSpin() then
+						break
+					end
+					visitedAtLeastOnce[targetPlayer] = true
+					pendingNewPlayers[targetPlayer] = nil
+					snapToPlayer(targetPlayer, caughtDwell, false, caughtSet)
 				end
-				visitedThisPass[newPlayer] = true
-				pendingNewPlayers[newPlayer] = nil
-				dwellOnPlayer(newPlayer, 0.06)
 			end
 
+			-- Catch any newly joined or just-respawned players immediately
 			for plr in pairs(pendingNewPlayers) do
 				if not canContinueSpin() then
 					break
 				end
-				if not visitedThisPass[plr] and isValidTargetPlayer(plr) then
-					visitedThisPass[plr] = true
+				if isValidTargetPlayer(plr) then
+					visitedAtLeastOnce[plr] = true
 					pendingNewPlayers[plr] = nil
-					dwellOnPlayer(plr, 0.06)
+					snapToPlayer(plr, 0.14, true, caughtSet)
+				end
+			end
+
+			-- Check if any live player hasn't been visited yet
+			local remainingUncaught = partitionLiveTargets(caughtSet)
+			if #remainingUncaught == 0 and (os.clock() - spinStart) >= (ISOH_SPIN_DURATION - 0.35) then
+				-- All live players gathered and spin is right at end -> proceed to compact void finisher
+				local allVisited = true
+				for _, plr in ipairs(Players:GetPlayers()) do
+					if not visitedAtLeastOnce[plr] and isValidTargetPlayer(plr) then
+						allVisited = false
+						break
+					end
+				end
+				if allVisited then
+					break
 				end
 			end
 		end
 	end
 
-	-- Phase 2: Right before skill finishes, teleport extremely far off-map (void edge)
+	-- Phase 2: Compact void-edge finisher (close enough outside map that zero victims drop out, impossible to escape)
 	state.inFarHold = true
-	local farCFrame = getFarVoidCFrame()
+	local voidCFrame = getVoidFinisherCFrame()
 	local maxHoldDeadline = spinStart + ISOH_SPIN_ANIM_LEN + 0.35
+	local firstVoidSnap = true
 
 	while not state.destroyed and state.runToken == myToken and character.Parent and root.Parent and humanoid.Health > 0 do
-		teleportRoot(character, root, farCFrame)
-		if animStopped or os.clock() >= maxHoldDeadline then
-			break
-		end
-		if not state.tojiFarmEnabled then
+		teleportRoot(character, root, voidCFrame, firstVoidSnap)
+		firstVoidSnap = false
+		if animStopped or os.clock() >= maxHoldDeadline or not state.tojiFarmEnabled then
 			break
 		end
 		RunService.Heartbeat:Wait()
 	end
 
-	-- Hold briefly after LastHit/Stopped so server registers finisher at far position
 	if not state.destroyed and state.runToken == myToken and state.tojiFarmEnabled and character.Parent and root.Parent and humanoid.Health > 0 then
 		local endBuffer = os.clock() + 0.15
 		while os.clock() < endBuffer and state.tojiFarmEnabled and state.runToken == myToken do
-			teleportRoot(character, root, farCFrame)
+			teleportRoot(character, root, voidCFrame, false)
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -698,11 +895,11 @@ local function runHeavenlySpinSequence(track)
 	state.inFarHold = false
 	state.lastSkillEndClock = os.clock()
 
-	-- Phase 3: Safely return back to map above void
+	-- Phase 3: Safely return to map and immediately resume underground invisibility desync if enabled
 	if character.Parent and root.Parent and humanoid.Health > 0 then
 		local safePos = (returnCFrame and isSafeMapPosition(returnCFrame.Position)) and returnCFrame or getSafeReturnCFrame()
-		for _ = 1, 3 do
-			teleportRoot(character, root, safePos)
+		for i = 1, 3 do
+			teleportRoot(character, root, safePos, i == 1)
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -710,6 +907,16 @@ local function runHeavenlySpinSequence(track)
 	clearConns(sequenceConns)
 	if state.runToken == myToken then
 		state.isRunningSequence = false
+		if state.invisibleEnabled then
+			local anchor = ensureHiddenAnchor()
+			local _, _, curRoot = getCharacterParts()
+			if curRoot then
+				local p = curRoot.Position
+				anchor.CFrame = CFrame.new(p.X, getHiddenRepY(), p.Z)
+				setReplicationRoot(anchor)
+				flushClientReplicator(anchor.CFrame, true)
+			end
+		end
 	end
 end
 
@@ -757,7 +964,7 @@ if LocalPlayer.Character then
 	task.spawn(bindCharacter, LocalPlayer.Character)
 end
 
--- Continuous safe-position tracker & strict anti-void guard
+-- Continuous safe-position tracker, strict anti-void guard & FE underground invisibility desync
 trackConn(state.connections, RunService.Heartbeat:Connect(function()
 	if state.destroyed then
 		return
@@ -767,19 +974,47 @@ trackConn(state.connections, RunService.Heartbeat:Connect(function()
 		return
 	end
 
+	if state.isRunningSequence or state.inFarHold then
+		return
+	end
+
+	-- Ensure root isn't stuck desynced if Invisible was disabled
+	if not state.invisibleEnabled then
+		restoreDesyncedRoot()
+	end
+
 	local pos = root.Position
 	local destroyY = getDestroyHeight()
 
 	-- Record grounded inside-map position for reliable recovery
-	if not state.isRunningSequence and not state.inFarHold then
-		if humanoid.FloorMaterial ~= Enum.Material.Air and isSafeMapPosition(pos) then
-			state.lastSafeMapCFrame = root.CFrame
+	if humanoid.FloorMaterial ~= Enum.Material.Air and isSafeMapPosition(pos) then
+		state.lastSafeMapCFrame = root.CFrame
+	end
+
+	-- Anti-void safety: never drop into the void
+	if pos.Y <= destroyY + 120 or (pos.Y < -580 and not state.invisData.desynced) then
+		teleportRoot(character, root, getSafeReturnCFrame(), true)
+		pos = root.Position
+	end
+
+	-- Apply FE server-replicated underground desync when Invisible is ON and not casting Spin
+	if state.invisibleEnabled and state.invisData.active and not state.invisData.desynced then
+		local invis = state.invisData
+		local realCF = root.CFrame
+		invis.savedCFrame = realCF
+		invis.savedLinearVel = root.AssemblyLinearVelocity
+		invis.savedAngularVel = root.AssemblyAngularVelocity
+
+		local hiddenCF = CFrame.new(pos.X, getHiddenRepY(), pos.Z) * realCF.Rotation
+		local anchor = ensureHiddenAnchor()
+		anchor.CFrame = hiddenCF
+
+		if GameRefs.Replication and GameRefs.Replication.characterRoot ~= anchor then
+			setReplicationRoot(anchor)
 		end
 
-		-- Anti-void safety: never drop into the void
-		if pos.Y <= destroyY + 120 or (Vector3.new(pos.X, 0, pos.Z).Magnitude > MAP_SAFE_RADIUS and pos.Y < -350) then
-			teleportRoot(character, root, getSafeReturnCFrame())
-		end
+		invis.desynced = true
+		root.CFrame = hiddenCF
 	end
 end))
 
@@ -789,7 +1024,6 @@ task.spawn(function()
 		if state.tojiFarmEnabled and not state.isRunningSequence then
 			local character, humanoid, root = getCharacterParts()
 			if character and humanoid and root and humanoid.Health > 0 then
-				-- Check if HeavenlySpin started externally
 				local activeTrack = nil
 				for _, track in ipairs(humanoid:GetPlayingAnimationTracks()) do
 					if isIsohSpinTrack(track) then
@@ -804,6 +1038,7 @@ task.spawn(function()
 					local now = os.clock()
 					if now - state.lastCastAttemptClock >= 0.75 then
 						state.lastCastAttemptClock = now
+						restoreDesyncedRoot()
 						if GameRefs.AbilityController then
 							pcall(function()
 								GameRefs.AbilityController:ActivateAbility(ISOH_SPIN_ABILITY)
@@ -865,7 +1100,7 @@ local MainSection = MainTab:Section({
 
 MainSection:Toggle({
 	Title = "Toji Farm",
-	Desc = "Auto-spin teleport across live players & far-map finisher",
+	Desc = "Gather all players with Heavenly Spin & compact void finisher",
 	Value = false,
 	Callback = function(enabled)
 		state.tojiFarmEnabled = enabled == true
@@ -883,8 +1118,12 @@ MainSection:Toggle({
 			if wasRunning then
 				local character, humanoid, root = getCharacterParts()
 				if character and humanoid and root and humanoid.Health > 0 and not isSafeMapPosition(root.Position) then
-					teleportRoot(character, root, getSafeReturnCFrame())
+					teleportRoot(character, root, getSafeReturnCFrame(), true)
 				end
+			end
+			if state.invisibleEnabled then
+				local anchor = ensureHiddenAnchor()
+				setReplicationRoot(anchor)
 			end
 			notify("Toji Farm", "Disabled.", 2, "info")
 		end
@@ -893,7 +1132,7 @@ MainSection:Toggle({
 
 InvisibleToggle = MainSection:Toggle({
 	Title = "Invisible",
-	Desc = "Hide character model, VFX and overhead player name",
+	Desc = "FE server-replicated desync + hide character, VFX & name",
 	Value = false,
 	Callback = function(enabled)
 		setInvisible(enabled == true, false)
@@ -910,9 +1149,10 @@ local function cleanupAll()
 	state.isRunningSequence = false
 	state.inFarHold = false
 
+	restoreDesyncedRoot()
 	local character, humanoid, root = getCharacterParts()
 	if character and humanoid and root and humanoid.Health > 0 and not isSafeMapPosition(root.Position) then
-		teleportRoot(character, root, getSafeReturnCFrame())
+		teleportRoot(character, root, getSafeReturnCFrame(), true)
 	end
 
 	setInvisible(false, false)
