@@ -109,6 +109,8 @@ local ISOH_SPIN_DURATION = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.Spin
 local ISOH_SPIN_ANIM_LEN = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.Animations and GameRefs.IsohSpinData.Animations.Spin and GameRefs.IsohSpinData.Animations.Spin.Length) or 6.2
 local ISOH_SPIN_COOLDOWN = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.MoveCooldown) or 21
 local CLIENT_REP_RATE = (GameRefs.ReplicatorData and GameRefs.ReplicatorData.ClientReplicationRate) or 0.05
+local SUPER_FAST_REP_INTERVAL = 0.018
+local GOLDEN_ANGLE = 2.399963229728653
 
 -- Compact void drop just outside the playable map edges (map X:[-561..739], Z:[-877..515], Y:[-540..295])
 local VOID_JUMP_XZ = Vector2.new(1200, 900)
@@ -134,7 +136,11 @@ local state = {
 		active = false,
 		desynced = false,
 		combatUntil = 0,
+		hitLockUntil = 0,
+		combatPulseReal = false,
 		wasCombatSyncing = false,
+		scatterStep = 0,
+		lastScatterPos = nil,
 		savedCFrame = nil,
 		savedLinearVel = nil,
 		savedAngularVel = nil,
@@ -198,6 +204,29 @@ local function getHiddenRepY()
 	return math.max(destroyY + 350, 1500)
 end
 
+local function getSuperFastScatterCFrame(realCF)
+	local invis = state.invisData
+	local step = (invis.scatterStep or 0) + 1
+	invis.scatterStep = step
+
+	local destroyY = getDestroyHeight()
+	local pos = realCF.Position
+	local angle = step * GOLDEN_ANGLE + math.random() * 0.75
+	local radius = math.random(320, 960)
+	local scatterX = math.clamp(pos.X + math.cos(angle) * radius, -1750, 1750)
+	local scatterZ = math.clamp(pos.Z + math.sin(angle) * radius, -1750, 1750)
+	local scatterY
+	if destroyY <= -1200 then
+		-- Randomly cycle across safe deep underground strata well above -2000 void
+		scatterY = -math.random(760, 1380)
+	else
+		scatterY = math.max(destroyY + 450, 1450) + math.random(0, 420)
+	end
+
+	local rot = CFrame.Angles(0, (math.random() - 0.5) * 6.283185, 0)
+	return CFrame.new(scatterX, scatterY, scatterZ) * rot
+end
+
 local function getVoidFinisherCFrame()
 	local destroyY = getDestroyHeight()
 	local targetY = (destroyY <= -1200) and -750 or math.max(destroyY + 350, -350)
@@ -250,15 +279,22 @@ local function restoreDesyncedRoot()
 	end
 	local _, _, root = getCharacterParts()
 	if root and root.Parent then
-		root.CFrame = invis.savedCFrame
-		if invis.savedLinearVel then
-			root.AssemblyLinearVelocity = invis.savedLinearVel
-		end
-		if invis.savedAngularVel then
-			root.AssemblyAngularVelocity = invis.savedAngularVel
+		-- If server explicitly grabbed/moved root onto the surface, preserve server position instead of snapping back
+		local serverMovedToMap = invis.lastScatterPos
+			and (root.Position - invis.lastScatterPos).Magnitude > 140
+			and isSafeMapPosition(root.Position)
+		if not serverMovedToMap then
+			root.CFrame = invis.savedCFrame
+			if invis.savedLinearVel then
+				root.AssemblyLinearVelocity = invis.savedLinearVel
+			end
+			if invis.savedAngularVel then
+				root.AssemblyAngularVelocity = invis.savedAngularVel
+			end
 		end
 	end
 	invis.desynced = false
+	invis.lastScatterPos = nil
 end
 
 local function getSafeReturnCFrame()
@@ -285,9 +321,10 @@ local function zeroRootMotion(root)
 	end
 end
 
-local function flushClientReplicator(rootCFrame, forceFlush)
+local function flushClientReplicator(rootCFrame, forceFlush, minInterval)
 	local now = os.clock()
-	if not forceFlush and (now - state.lastRepFlushClock < CLIENT_REP_RATE) then
+	local rate = minInterval or CLIENT_REP_RATE
+	if not forceFlush and (now - state.lastRepFlushClock < rate) then
 		return
 	end
 	state.lastRepFlushClock = now
@@ -370,13 +407,41 @@ local function bindRenderRestore()
 		end)
 	end
 	if not invis.preSimConn then
-		-- Restore before every physics step so 30fps/multi-step mobile never simulates underground
+		-- Restore before every physics step so local camera/movement stay smooth; keep hiddenAnchor scrambling for Replication
 		invis.preSimConn = RunService.PreSimulation:Connect(function()
-			if state.invisData.active and not state.isRunningSequence and not state.inFarHold then
+			local curInvis = state.invisData
+			if curInvis.active and not state.isRunningSequence and not state.inFarHold then
 				restoreDesyncedRoot()
+				if curInvis.hiddenAnchor and curInvis.hiddenAnchor.Parent then
+					local _, _, r = getCharacterParts()
+					if r and GameRefs.Replication and GameRefs.Replication.characterRoot == curInvis.hiddenAnchor then
+						curInvis.hiddenAnchor.CFrame = getSuperFastScatterCFrame(r.CFrame)
+					end
+				end
 			end
 		end)
 	end
+end
+
+local function applySuperFastScatter(root, realCF, forceFlush, repInterval)
+	local invis = state.invisData
+	invis.savedCFrame = realCF
+	invis.savedLinearVel = root.AssemblyLinearVelocity
+	invis.savedAngularVel = root.AssemblyAngularVelocity
+
+	local scatterCF = getSuperFastScatterCFrame(realCF)
+	local anchor = ensureHiddenAnchor()
+	anchor.CFrame = scatterCF
+
+	if GameRefs.Replication and GameRefs.Replication.characterRoot ~= anchor then
+		setReplicationRoot(anchor)
+	end
+
+	flushClientReplicator(scatterCF, forceFlush, repInterval or SUPER_FAST_REP_INTERVAL)
+
+	invis.desynced = true
+	invis.lastScatterPos = scatterCF.Position
+	root.CFrame = scatterCF
 end
 
 local function unbindRenderRestore()
@@ -435,7 +500,10 @@ local function clearInvisibilityEffects(restoreInstances)
 	restoreDesyncedRoot()
 	invis.active = false
 	invis.combatUntil = 0
+	invis.hitLockUntil = 0
+	invis.combatPulseReal = false
 	invis.wasCombatSyncing = false
+	invis.lastScatterPos = nil
 	invis.savedCFrame = nil
 	invis.savedLinearVel = nil
 	invis.savedAngularVel = nil
@@ -497,8 +565,7 @@ local function applyInvisibilityToCharacter(character)
 	local anchor = ensureHiddenAnchor()
 	local _, humanoid, root = getCharacterParts(character)
 	if root then
-		local pos = root.Position
-		anchor.CFrame = CFrame.new(pos.X, getHiddenRepY(), pos.Z)
+		anchor.CFrame = getSuperFastScatterCFrame(root.CFrame)
 		if not state.isRunningSequence and not state.inFarHold then
 			setReplicationRoot(anchor)
 			flushClientReplicator(anchor.CFrame, true)
@@ -672,16 +739,22 @@ local function isInCombatSyncWindow()
 	return false
 end
 
-local function syncRealCombatWindow(duration)
+local function syncRealCombatWindow(duration, hitLockDuration)
 	local invis = state.invisData
 	if state.destroyed or not invis.active then
 		return
 	end
 
-	local windowEnd = os.clock() + (duration or 0.60)
+	local now = os.clock()
+	local windowEnd = now + (duration or 0.60)
 	if windowEnd > (invis.combatUntil or 0) then
 		invis.combatUntil = windowEnd
 	end
+	local lockEnd = now + (hitLockDuration or 0.036)
+	if lockEnd > (invis.hitLockUntil or 0) then
+		invis.hitLockUntil = lockEnd
+	end
+	invis.combatPulseReal = false
 	invis.wasCombatSyncing = true
 
 	if state.isRunningSequence or state.inFarHold then
@@ -1187,12 +1260,16 @@ local function runHeavenlySpinSequence(track)
 	clearConns(sequenceConns)
 	if state.runToken == myToken then
 		state.isRunningSequence = false
+		state.invisData.combatUntil = 0
+		state.invisData.hitLockUntil = 0
+		state.invisData.combatPulseReal = false
+		state.invisData.wasCombatSyncing = false
+		state.invisData.lastScatterPos = nil
 		if state.invisibleEnabled then
 			local anchor = ensureHiddenAnchor()
 			local _, _, curRoot = getCharacterParts()
 			if curRoot then
-				local p = curRoot.Position
-				anchor.CFrame = CFrame.new(p.X, getHiddenRepY(), p.Z)
+				anchor.CFrame = getSuperFastScatterCFrame(curRoot.CFrame)
 				setReplicationRoot(anchor)
 				flushClientReplicator(anchor.CFrame, true)
 			end
@@ -1205,7 +1282,10 @@ local function bindCharacter(character)
 	clearConns(state.charConnections)
 	state.lastSafeMapCFrame = nil
 	state.invisData.combatUntil = 0
+	state.invisData.hitLockUntil = 0
+	state.invisData.combatPulseReal = false
 	state.invisData.wasCombatSyncing = false
+	state.invisData.lastScatterPos = nil
 
 	if not character then
 		return
@@ -1240,9 +1320,52 @@ local function bindCharacter(character)
 	end
 	local animator = humanoid:WaitForChild("Animator", 5) or humanoid
 
+	local function bindHitMarkers(track)
+		local trackConns = {}
+		local cleaned = false
+		local function cleanupTrack()
+			if cleaned then
+				return
+			end
+			cleaned = true
+			clearConns(trackConns)
+		end
+
+		local function onHitMarker()
+			if state.invisData.active and not state.isRunningSequence and not state.inFarHold and isInCombatSyncWindow() then
+				syncRealCombatWindow(0.20, 0.042)
+			end
+		end
+
+		local krOk, krSig = pcall(function()
+			return track.KeyframeReached
+		end)
+		if krOk and krSig then
+			trackConn(trackConns, krSig:Connect(onHitMarker))
+		end
+
+		for _, markerName in ipairs({ "Hit", "Hit1", "Hit2", "Hit3", "Hit4", "Hit5", "Hit6", "LastHit", "Slam", "Grab", "Slash", "Punch", "Kick", "Damage", "Fire", "Release" }) do
+			local ok, sig = pcall(function()
+				return track:GetMarkerReachedSignal(markerName)
+			end)
+			if ok and sig then
+				trackConn(trackConns, sig:Connect(onHitMarker))
+			end
+		end
+
+		trackConn(trackConns, character.AncestryChanged:Connect(function(_, parent)
+			if not parent then
+				cleanupTrack()
+			end
+		end))
+		trackConn(state.charConnections, track.Stopped:Connect(cleanupTrack))
+	end
+
 	local function onAnimPlayed(track)
 		if state.tojiFarmEnabled and isIsohSpinTrack(track) and not state.isRunningSequence then
 			task.spawn(runHeavenlySpinSequence, track)
+		elseif track then
+			bindHitMarkers(track)
 		end
 	end
 
@@ -1294,37 +1417,35 @@ trackConn(state.connections, RunService.Heartbeat:Connect(function()
 		pos = root.Position
 	end
 
-	-- Pause underground desync during combat window so M1s, dashes & skills hit on server
+	-- Super-fast teleport desync: idle scatters 100% underground; combat pulses real hit frames <-> super-fast scatter
 	if state.invisibleEnabled and state.invisData.active then
 		local invis = state.invisData
+		restoreDesyncedRoot()
+		local realCF = root.CFrame
+
 		if isInCombatSyncWindow() then
-			restoreDesyncedRoot()
-			if GameRefs.Replication and GameRefs.Replication.characterRoot ~= root then
-				setReplicationRoot(root)
-			end
-			invis.savedCFrame = root.CFrame
-			invis.wasCombatSyncing = true
-		elseif not invis.desynced then
-			local realCF = root.CFrame
-			invis.savedCFrame = realCF
-			invis.savedLinearVel = root.AssemblyLinearVelocity
-			invis.savedAngularVel = root.AssemblyAngularVelocity
-
-			local hiddenCF = CFrame.new(pos.X, getHiddenRepY(), pos.Z) * realCF.Rotation
-			local anchor = ensureHiddenAnchor()
-			anchor.CFrame = hiddenCF
-
-			if GameRefs.Replication and GameRefs.Replication.characterRoot ~= anchor then
-				setReplicationRoot(anchor)
+			local now = os.clock()
+			local wantRealPulse = now < (invis.hitLockUntil or 0)
+			if not wantRealPulse then
+				invis.combatPulseReal = not invis.combatPulseReal
+				wantRealPulse = invis.combatPulseReal
 			end
 
-			if invis.wasCombatSyncing then
-				invis.wasCombatSyncing = false
-				flushClientReplicator(hiddenCF, true)
+			if wantRealPulse then
+				if GameRefs.Replication and GameRefs.Replication.characterRoot ~= root then
+					setReplicationRoot(root)
+				end
+				invis.savedCFrame = realCF
+				invis.wasCombatSyncing = true
+				flushClientReplicator(realCF, true)
+			else
+				invis.wasCombatSyncing = true
+				applySuperFastScatter(root, realCF, true, SUPER_FAST_REP_INTERVAL)
 			end
-
-			invis.desynced = true
-			root.CFrame = hiddenCF
+		else
+			local forceFlush = invis.wasCombatSyncing == true
+			invis.wasCombatSyncing = false
+			applySuperFastScatter(root, realCF, forceFlush, SUPER_FAST_REP_INTERVAL)
 		end
 	end
 end))
@@ -1443,7 +1564,7 @@ MainSection:Toggle({
 
 InvisibleToggle = MainSection:Toggle({
 	Title = "Invisible",
-	Desc = "FE server-replicated desync + hide character, VFX & name",
+	Desc = "Super-fast FE teleport desync + hide character, VFX & name",
 	Value = false,
 	Callback = function(enabled)
 		setInvisible(enabled == true, false)
