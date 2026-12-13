@@ -87,8 +87,11 @@ local GameRefs = {
 	AbilityController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Ability", "AbilityController")),
 	CooldownController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Cooldown", "CooldownController")),
 	HotbarController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Hotbar", "HotbarController")),
+	MovementController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Movement", "MovementController")),
+	WeaponController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Weapon", "WeaponController")),
 	StateController = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "State", "StateController")),
 	Replication = tryRequire(findPath(ReplicatedStorage, "Client", "Features", "Character", "Replication")),
+	KeybindData = tryRequire(findPath(ReplicatedStorage, "Shared", "Data", "KeybindData")),
 	StateEnum = tryRequire(findPath(ReplicatedStorage, "Shared", "Enums", "State", "StateEnum")),
 	TransparencyUtility = tryRequire(findPath(ReplicatedStorage, "Shared", "Utility", "TransparencyUtility")),
 	CharacterPacket = tryRequire(findPath(ReplicatedStorage, "Shared", "Network", "CharacterPacket")),
@@ -130,6 +133,8 @@ local state = {
 	invisData = {
 		active = false,
 		desynced = false,
+		combatUntil = 0,
+		wasCombatSyncing = false,
 		savedCFrame = nil,
 		savedLinearVel = nil,
 		savedAngularVel = nil,
@@ -140,6 +145,9 @@ local state = {
 		connections = {},
 		renderBound = false,
 		preSimConn = nil,
+		origActivateAbility = nil,
+		origReleaseAbility = nil,
+		origDashCast = nil,
 	},
 }
 
@@ -426,6 +434,8 @@ local function clearInvisibilityEffects(restoreInstances)
 	local invis = state.invisData
 	restoreDesyncedRoot()
 	invis.active = false
+	invis.combatUntil = 0
+	invis.wasCombatSyncing = false
 	invis.savedCFrame = nil
 	invis.savedLinearVel = nil
 	invis.savedAngularVel = nil
@@ -575,10 +585,280 @@ local function setInvisible(enabled, syncUI)
 	end
 end
 
--- Restore real position right on input so manual attacks/skills read true surface position
-trackConn(state.connections, UserInputService.InputBegan:Connect(function()
-	if state.invisData.active and not state.isRunningSequence and not state.inFarHold then
-		restoreDesyncedRoot()
+--// Combat Sync Window (keeps server hitboxes accurate for M1s, dashes & skills while Invisible is ON)
+local COMBAT_STATE_KEYS = { "Attack", "Cast", "Hold", "Dash" }
+local COMBAT_KEYBIND_DURATIONS = {
+	LightAttack = 0.65,
+	Dash = 0.65,
+	Slot1 = 0.90,
+	Slot2 = 0.90,
+	Slot3 = 0.90,
+	Slot4 = 0.90,
+	Gear = 0.70,
+	CursedEnergy = 0.75,
+	Awaken = 1.00,
+}
+
+local COMBAT_STATE_SET = {}
+if GameRefs.StateEnum then
+	for _, key in ipairs(COMBAT_STATE_KEYS) do
+		local val = GameRefs.StateEnum[key]
+		if val ~= nil then
+			COMBAT_STATE_SET[val] = true
+		end
+	end
+end
+
+local function connectSignal(list, signal, fn)
+	if not signal then
+		return nil
+	end
+	local ok, conn = pcall(function()
+		return signal:Connect(fn)
+	end)
+	if ok and conn then
+		return trackConn(list, conn)
+	end
+	return nil
+end
+
+local function hasActiveCombatState()
+	local sc = GameRefs.StateController
+	local se = GameRefs.StateEnum
+	if sc and se and type(sc.GetState) == "function" then
+		for _, key in ipairs(COMBAT_STATE_KEYS) do
+			local stateName = se[key]
+			if stateName then
+				local ok, active = pcall(function()
+					return sc:GetState(stateName)
+				end)
+				if ok and active then
+					return true
+				end
+			end
+		end
+	end
+
+	local wc = GameRefs.WeaponController
+	if wc and (wc.HoldingM1 or wc.IsAttacking) then
+		return true
+	end
+
+	local mc = GameRefs.MovementController
+	if mc and mc.isDashing then
+		return true
+	end
+
+	local ac = GameRefs.AbilityController
+	if ac and ac.CastingAbility then
+		return true
+	end
+
+	return false
+end
+
+local function isInCombatSyncWindow()
+	local invis = state.invisData
+	if not invis.active then
+		return false
+	end
+	if os.clock() < (invis.combatUntil or 0) then
+		return true
+	end
+	if hasActiveCombatState() then
+		invis.combatUntil = os.clock() + 0.25
+		return true
+	end
+	return false
+end
+
+local function syncRealCombatWindow(duration)
+	local invis = state.invisData
+	if state.destroyed or not invis.active then
+		return
+	end
+
+	local windowEnd = os.clock() + (duration or 0.60)
+	if windowEnd > (invis.combatUntil or 0) then
+		invis.combatUntil = windowEnd
+	end
+	invis.wasCombatSyncing = true
+
+	if state.isRunningSequence or state.inFarHold then
+		return
+	end
+
+	restoreDesyncedRoot()
+	local _, _, root = getCharacterParts()
+	if root and root.Parent then
+		if GameRefs.Replication and GameRefs.Replication.characterRoot ~= root then
+			setReplicationRoot(root)
+		end
+		invis.savedCFrame = root.CFrame
+		flushClientReplicator(root.CFrame, true)
+	end
+end
+
+local function getMatchingCombatInputDuration(input, gameProcessed)
+	local kb = GameRefs.KeybindData
+	local hasM1Signal = GameRefs.WeaponController and GameRefs.WeaponController.M1Signal ~= nil
+
+	if kb then
+		for actionName, duration in pairs(COMBAT_KEYBIND_DURATIONS) do
+			local entry = kb[actionName]
+			if type(entry) == "table" then
+				local mk = entry.MouseKeyboard
+				local gp = entry.Gamepad
+				local matched = (mk ~= nil and (input.KeyCode == mk or input.UserInputType == mk))
+					or (gp ~= nil and input.KeyCode == gp)
+				if matched then
+					if input.UserInputType == Enum.UserInputType.MouseButton1 and (hasM1Signal or gameProcessed) then
+						return nil
+					end
+					return duration
+				end
+			end
+		end
+		return nil
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if hasM1Signal or gameProcessed then
+			return nil
+		end
+		return 0.65
+	end
+
+	local key = input.KeyCode
+	if key == Enum.KeyCode.Q then
+		return 0.65
+	elseif key == Enum.KeyCode.One or key == Enum.KeyCode.Two or key == Enum.KeyCode.Three or key == Enum.KeyCode.Four then
+		return 0.90
+	elseif key == Enum.KeyCode.Five then
+		return 0.70
+	elseif key == Enum.KeyCode.E then
+		return 0.75
+	elseif key == Enum.KeyCode.G then
+		return 1.00
+	end
+	return nil
+end
+
+local function restoreCombatMethodHooks()
+	local invis = state.invisData
+	local ac = GameRefs.AbilityController
+	if ac then
+		if invis.origActivateAbility then
+			ac.ActivateAbility = invis.origActivateAbility
+			invis.origActivateAbility = nil
+		end
+		if invis.origReleaseAbility then
+			ac.ReleaseAbility = invis.origReleaseAbility
+			invis.origReleaseAbility = nil
+		end
+	end
+	local dashMod = GameRefs.MovementController and GameRefs.MovementController.MovementFunctions and GameRefs.MovementController.MovementFunctions.Dash
+	if dashMod and invis.origDashCast then
+		dashMod.Cast = invis.origDashCast
+		invis.origDashCast = nil
+	end
+end
+
+-- Wrap combat controllers & signals so M1s, dashes, and skills fire from true surface root
+connectSignal(state.connections, GameRefs.WeaponController and GameRefs.WeaponController.M1Signal, function()
+	if state.invisData.active then
+		syncRealCombatWindow(0.65)
+	end
+end)
+
+connectSignal(state.connections, GameRefs.HotbarController and GameRefs.HotbarController.SlotPressed, function()
+	if state.invisData.active then
+		syncRealCombatWindow(0.65)
+	end
+end)
+
+local function bindStateSignal(sig, duration)
+	connectSignal(state.connections, sig, function(stateName)
+		if state.invisData.active and COMBAT_STATE_SET[stateName] then
+			syncRealCombatWindow(duration)
+		end
+	end)
+end
+
+if GameRefs.StateController then
+	bindStateSignal(GameRefs.StateController.StateAddedSignal, 0.50)
+	bindStateSignal(GameRefs.StateController.ClientStateAddedSignal, 0.50)
+	bindStateSignal(GameRefs.StateController.StateRemovedSignal, 0.25)
+	bindStateSignal(GameRefs.StateController.ClientStateRemovedSignal, 0.25)
+end
+
+if GameRefs.AbilityController and type(GameRefs.AbilityController.ActivateAbility) == "function" then
+	local ac = GameRefs.AbilityController
+	local origActivate = ac.ActivateAbility
+	state.invisData.origActivateAbility = origActivate
+	ac.ActivateAbility = function(self, abilityName, ...)
+		local invis = state.invisData
+		local isIdleInvis = invis.active and not state.destroyed and not state.isRunningSequence and not state.inFarHold
+		if isIdleInvis then
+			restoreDesyncedRoot()
+			local _, _, root = getCharacterParts()
+			if root and root.Parent then
+				setReplicationRoot(root)
+				invis.savedCFrame = root.CFrame
+				flushClientReplicator(root.CFrame, true)
+			end
+		end
+
+		local results = table.pack(origActivate(self, abilityName, ...))
+		if isIdleInvis then
+			local activated = results[1] == true or (self and self.CastingAbility ~= nil and self.CastingAbility ~= false)
+			if activated then
+				syncRealCombatWindow(0.95)
+			elseif not isInCombatSyncWindow() then
+				local anchor = ensureHiddenAnchor()
+				setReplicationRoot(anchor)
+				flushClientReplicator(anchor.CFrame, true)
+			end
+		end
+		return table.unpack(results, 1, results.n)
+	end
+
+	if type(ac.ReleaseAbility) == "function" then
+		local origRelease = ac.ReleaseAbility
+		state.invisData.origReleaseAbility = origRelease
+		ac.ReleaseAbility = function(self, ...)
+			if state.invisData.active then
+				syncRealCombatWindow(0.50)
+			end
+			return origRelease(self, ...)
+		end
+	end
+end
+
+do
+	local dashMod = GameRefs.MovementController and GameRefs.MovementController.MovementFunctions and GameRefs.MovementController.MovementFunctions.Dash
+	if dashMod and type(dashMod.Cast) == "function" then
+		local origDashCast = dashMod.Cast
+		state.invisData.origDashCast = origDashCast
+		dashMod.Cast = function(char, params, ...)
+			if state.invisData.active then
+				syncRealCombatWindow(0.65)
+			end
+			return origDashCast(char, params, ...)
+		end
+	end
+end
+
+trackConn(state.connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not state.invisData.active or state.isRunningSequence or state.inFarHold then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() then
+		return
+	end
+	local duration = getMatchingCombatInputDuration(input, gameProcessed)
+	if duration then
+		syncRealCombatWindow(duration)
 	end
 end))
 
@@ -924,10 +1204,27 @@ end
 local function bindCharacter(character)
 	clearConns(state.charConnections)
 	state.lastSafeMapCFrame = nil
+	state.invisData.combatUntil = 0
+	state.invisData.wasCombatSyncing = false
 
 	if not character then
 		return
 	end
+
+	local function bindTool(inst)
+		if inst:IsA("Tool") then
+			trackConn(state.charConnections, inst.Activated:Connect(function()
+				if state.invisData.active then
+					syncRealCombatWindow(0.65)
+				end
+			end))
+		end
+	end
+
+	for _, child in ipairs(character:GetChildren()) do
+		bindTool(child)
+	end
+	trackConn(state.charConnections, character.ChildAdded:Connect(bindTool))
 
 	if state.invisibleEnabled then
 		task.defer(function()
@@ -997,24 +1294,38 @@ trackConn(state.connections, RunService.Heartbeat:Connect(function()
 		pos = root.Position
 	end
 
-	-- Apply FE server-replicated underground desync when Invisible is ON and not casting Spin
-	if state.invisibleEnabled and state.invisData.active and not state.invisData.desynced then
+	-- Pause underground desync during combat window so M1s, dashes & skills hit on server
+	if state.invisibleEnabled and state.invisData.active then
 		local invis = state.invisData
-		local realCF = root.CFrame
-		invis.savedCFrame = realCF
-		invis.savedLinearVel = root.AssemblyLinearVelocity
-		invis.savedAngularVel = root.AssemblyAngularVelocity
+		if isInCombatSyncWindow() then
+			restoreDesyncedRoot()
+			if GameRefs.Replication and GameRefs.Replication.characterRoot ~= root then
+				setReplicationRoot(root)
+			end
+			invis.savedCFrame = root.CFrame
+			invis.wasCombatSyncing = true
+		elseif not invis.desynced then
+			local realCF = root.CFrame
+			invis.savedCFrame = realCF
+			invis.savedLinearVel = root.AssemblyLinearVelocity
+			invis.savedAngularVel = root.AssemblyAngularVelocity
 
-		local hiddenCF = CFrame.new(pos.X, getHiddenRepY(), pos.Z) * realCF.Rotation
-		local anchor = ensureHiddenAnchor()
-		anchor.CFrame = hiddenCF
+			local hiddenCF = CFrame.new(pos.X, getHiddenRepY(), pos.Z) * realCF.Rotation
+			local anchor = ensureHiddenAnchor()
+			anchor.CFrame = hiddenCF
 
-		if GameRefs.Replication and GameRefs.Replication.characterRoot ~= anchor then
-			setReplicationRoot(anchor)
+			if GameRefs.Replication and GameRefs.Replication.characterRoot ~= anchor then
+				setReplicationRoot(anchor)
+			end
+
+			if invis.wasCombatSyncing then
+				invis.wasCombatSyncing = false
+				flushClientReplicator(hiddenCF, true)
+			end
+
+			invis.desynced = true
+			root.CFrame = hiddenCF
 		end
-
-		invis.desynced = true
-		root.CFrame = hiddenCF
 	end
 end))
 
@@ -1156,6 +1467,7 @@ local function cleanupAll()
 	end
 
 	setInvisible(false, false)
+	restoreCombatMethodHooks()
 	clearConns(state.charConnections)
 	clearConns(state.connections)
 
