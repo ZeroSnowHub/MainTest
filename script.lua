@@ -109,7 +109,10 @@ local ISOH_SPIN_DURATION = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.Spin
 local ISOH_SPIN_ANIM_LEN = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.Animations and GameRefs.IsohSpinData.Animations.Spin and GameRefs.IsohSpinData.Animations.Spin.Length) or 6.2
 local ISOH_SPIN_COOLDOWN = (GameRefs.IsohSpinData and GameRefs.IsohSpinData.MoveCooldown) or 21
 local CLIENT_REP_RATE = (GameRefs.ReplicatorData and GameRefs.ReplicatorData.ClientReplicationRate) or 0.05
-local SUPER_FAST_REP_INTERVAL = 0.018
+local IDLE_UNDERGROUND_INTERVAL = 0.05
+local SERIAL_LEAP_STEP = 90
+local COMBAT_REAL_HOLD = 0.042
+local COMBAT_LEAP_HOLD = 0.014
 local GOLDEN_ANGLE = 2.399963229728653
 
 -- Compact void drop just outside the playable map edges (map X:[-561..739], Z:[-877..515], Y:[-540..295])
@@ -136,9 +139,8 @@ local state = {
 		active = false,
 		desynced = false,
 		combatUntil = 0,
-		hitLockUntil = 0,
-		combatPulseReal = false,
-		wasCombatSyncing = false,
+		combatPhase = "idle",
+		phaseUntil = 0,
 		scatterStep = 0,
 		lastScatterPos = nil,
 		savedCFrame = nil,
@@ -218,7 +220,7 @@ local function getSuperFastScatterCFrame(realCF)
 	local scatterY
 	if destroyY <= -1200 then
 		-- Randomly cycle across safe deep underground strata well above -2000 void
-		scatterY = -math.random(760, 1380)
+		scatterY = -math.random(1280, 1480)
 	else
 		scatterY = math.max(destroyY + 450, 1450) + math.random(0, 420)
 	end
@@ -321,7 +323,19 @@ local function zeroRootMotion(root)
 	end
 end
 
-local function flushClientReplicator(rootCFrame, forceFlush, minInterval)
+local function syncSerialFromReplication()
+	if GameRefs.Replication and type(GameRefs.Replication.localFrame) == "number" then
+		state.localFrame = GameRefs.Replication.localFrame % 256
+	end
+end
+
+local function syncSerialToReplication()
+	if GameRefs.Replication and type(GameRefs.Replication.localFrame) == "number" then
+		GameRefs.Replication.localFrame = state.localFrame % 256
+	end
+end
+
+local function flushClientReplicator(rootCFrame, forceFlush, minInterval, serialStep)
 	local now = os.clock()
 	local rate = minInterval or CLIENT_REP_RATE
 	if not forceFlush and (now - state.lastRepFlushClock < rate) then
@@ -334,7 +348,8 @@ local function flushClientReplicator(rootCFrame, forceFlush, minInterval)
 	if not (packet and packet.OutgoingClientReplicator and repData and repData.EncodeCFrame) then
 		return
 	end
-	state.localFrame = (state.localFrame + 1) % 256
+	local step = serialStep or 1
+	state.localFrame = (state.localFrame + step) % 256
 	local ok, p, yR, xR = pcall(repData.EncodeCFrame, rootCFrame)
 	if ok and p then
 		pcall(function()
@@ -407,42 +422,30 @@ local function bindRenderRestore()
 		end)
 	end
 	if not invis.preSimConn then
-		-- Restore before every physics step so local camera/movement stay smooth; keep hiddenAnchor scrambling for Replication
+		-- Restore before every physics step so local camera/movement stay smooth
 		invis.preSimConn = RunService.PreSimulation:Connect(function()
-			local curInvis = state.invisData
-			if curInvis.active and not state.isRunningSequence and not state.inFarHold then
+			if state.invisData.active and not state.isRunningSequence and not state.inFarHold then
 				restoreDesyncedRoot()
-				if curInvis.hiddenAnchor and curInvis.hiddenAnchor.Parent then
-					local _, _, r = getCharacterParts()
-					if r and GameRefs.Replication and GameRefs.Replication.characterRoot == curInvis.hiddenAnchor then
-						curInvis.hiddenAnchor.CFrame = getSuperFastScatterCFrame(r.CFrame)
-					end
-				end
 			end
 		end)
 	end
 end
 
-local function keepReplicatorScattered(realCF, forceFlush, repInterval)
-	local scatterCF = getSuperFastScatterCFrame(realCF)
-	local anchor = ensureHiddenAnchor()
-	anchor.CFrame = scatterCF
-
-	if GameRefs.Replication and GameRefs.Replication.characterRoot ~= anchor then
-		setReplicationRoot(anchor)
+local function ensureExclusiveReplication()
+	if GameRefs.Replication and GameRefs.Replication.characterRoot ~= nil then
+		setReplicationRoot(nil)
 	end
-
-	flushClientReplicator(scatterCF, forceFlush, repInterval or SUPER_FAST_REP_INTERVAL)
-	return scatterCF
 end
 
-local function applySuperFastScatter(root, realCF, forceFlush, repInterval)
+local function applyUndergroundLeap(root, realCF, forceFlush, serialStep, minInterval)
 	local invis = state.invisData
 	invis.savedCFrame = realCF
 	invis.savedLinearVel = root.AssemblyLinearVelocity
 	invis.savedAngularVel = root.AssemblyAngularVelocity
 
-	local scatterCF = keepReplicatorScattered(realCF, forceFlush, repInterval)
+	local scatterCF = getSuperFastScatterCFrame(realCF)
+	ensureExclusiveReplication()
+	flushClientReplicator(scatterCF, forceFlush, minInterval or IDLE_UNDERGROUND_INTERVAL, serialStep or 1)
 
 	invis.desynced = true
 	invis.lastScatterPos = scatterCF.Position
@@ -505,9 +508,8 @@ local function clearInvisibilityEffects(restoreInstances)
 	restoreDesyncedRoot()
 	invis.active = false
 	invis.combatUntil = 0
-	invis.hitLockUntil = 0
-	invis.combatPulseReal = false
-	invis.wasCombatSyncing = false
+	invis.combatPhase = "idle"
+	invis.phaseUntil = 0
 	invis.lastScatterPos = nil
 	invis.savedCFrame = nil
 	invis.savedLinearVel = nil
@@ -517,7 +519,13 @@ local function clearInvisibilityEffects(restoreInstances)
 
 	local character, _, root = getCharacterParts()
 	if root then
+		if restoreInstances then
+			flushClientReplicator(root.CFrame, true, 0, 1)
+		end
+		syncSerialToReplication()
 		setReplicationRoot(root)
+	else
+		syncSerialToReplication()
 	end
 	if restoreInstances then
 		destroyHiddenAnchor()
@@ -566,14 +574,15 @@ local function applyInvisibilityToCharacter(character)
 
 	local invis = state.invisData
 	invis.active = true
+	invis.combatPhase = "idle"
+	invis.phaseUntil = 0
+	syncSerialFromReplication()
 
-	local anchor = ensureHiddenAnchor()
 	local _, humanoid, root = getCharacterParts(character)
 	if root then
-		anchor.CFrame = getSuperFastScatterCFrame(root.CFrame)
 		if not state.isRunningSequence and not state.inFarHold then
-			setReplicationRoot(anchor)
-			flushClientReplicator(anchor.CFrame, true)
+			setReplicationRoot(nil)
+			flushClientReplicator(getSuperFastScatterCFrame(root.CFrame), true, 0, SERIAL_LEAP_STEP)
 		end
 	end
 	bindRenderRestore()
@@ -744,23 +753,17 @@ local function isInCombatSyncWindow()
 	return false
 end
 
-local function syncRealCombatWindow(duration, hitLockDuration)
+local function syncRealCombatWindow(duration)
 	local invis = state.invisData
 	if state.destroyed or not invis.active then
 		return
 	end
 
 	local now = os.clock()
-	local windowEnd = now + (duration or 0.60)
+	local windowEnd = now + (duration or 0.65)
 	if windowEnd > (invis.combatUntil or 0) then
 		invis.combatUntil = windowEnd
 	end
-	local lockEnd = now + (hitLockDuration or 0.036)
-	if lockEnd > (invis.hitLockUntil or 0) then
-		invis.hitLockUntil = lockEnd
-	end
-	invis.combatPulseReal = false
-	invis.wasCombatSyncing = true
 
 	if state.isRunningSequence or state.inFarHold then
 		return
@@ -769,8 +772,14 @@ local function syncRealCombatWindow(duration, hitLockDuration)
 	restoreDesyncedRoot()
 	local _, _, root = getCharacterParts()
 	if root and root.Parent then
+		ensureExclusiveReplication()
 		invis.savedCFrame = root.CFrame
-		keepReplicatorScattered(root.CFrame, false, SUPER_FAST_REP_INTERVAL)
+		-- Only emit a single realCF (+1) packet if not already in an active real burst
+		if invis.combatPhase ~= "real" then
+			invis.combatPhase = "real"
+			invis.phaseUntil = now + COMBAT_REAL_HOLD
+			flushClientReplicator(root.CFrame, true, 0, 1)
+		end
 	end
 end
 
@@ -874,12 +883,19 @@ if GameRefs.AbilityController and type(GameRefs.AbilityController.ActivateAbilit
 	ac.ActivateAbility = function(self, abilityName, ...)
 		local invis = state.invisData
 		local isIdleInvis = invis.active and not state.destroyed and not state.isRunningSequence and not state.inFarHold
+		local startedRealBurst = false
 		if isIdleInvis then
 			restoreDesyncedRoot()
+			ensureExclusiveReplication()
 			local _, _, root = getCharacterParts()
 			if root and root.Parent then
 				invis.savedCFrame = root.CFrame
-				keepReplicatorScattered(root.CFrame, false, SUPER_FAST_REP_INTERVAL)
+				if invis.combatPhase ~= "real" then
+					invis.combatPhase = "real"
+					invis.phaseUntil = os.clock() + COMBAT_REAL_HOLD
+					flushClientReplicator(root.CFrame, true, 0, 1)
+					startedRealBurst = true
+				end
 			end
 		end
 
@@ -888,10 +904,12 @@ if GameRefs.AbilityController and type(GameRefs.AbilityController.ActivateAbilit
 			local activated = results[1] == true or (self and self.CastingAbility ~= nil and self.CastingAbility ~= false)
 			if activated then
 				syncRealCombatWindow(0.95)
-			else
+			elseif startedRealBurst and not isInCombatSyncWindow() then
+				invis.combatPhase = "idle"
+				invis.phaseUntil = 0
 				local _, _, curRoot = getCharacterParts()
 				if curRoot and curRoot.Parent then
-					keepReplicatorScattered(curRoot.CFrame, false, SUPER_FAST_REP_INTERVAL)
+					applyUndergroundLeap(curRoot, curRoot.CFrame, true, SERIAL_LEAP_STEP, 0)
 				end
 			end
 		end
@@ -1084,6 +1102,7 @@ local function runHeavenlySpinSequence(track)
 		setInvisible(true, true)
 	end
 	-- Replicate real root during active Spin so server hitbox registers every player
+	syncSerialToReplication()
 	setReplicationRoot(root)
 
 	local returnCFrame = getSafeReturnCFrame()
@@ -1263,17 +1282,15 @@ local function runHeavenlySpinSequence(track)
 	if state.runToken == myToken then
 		state.isRunningSequence = false
 		state.invisData.combatUntil = 0
-		state.invisData.hitLockUntil = 0
-		state.invisData.combatPulseReal = false
-		state.invisData.wasCombatSyncing = false
+		state.invisData.combatPhase = "idle"
+		state.invisData.phaseUntil = 0
 		state.invisData.lastScatterPos = nil
 		if state.invisibleEnabled then
-			local anchor = ensureHiddenAnchor()
+			syncSerialFromReplication()
+			setReplicationRoot(nil)
 			local _, _, curRoot = getCharacterParts()
 			if curRoot then
-				anchor.CFrame = getSuperFastScatterCFrame(curRoot.CFrame)
-				setReplicationRoot(anchor)
-				flushClientReplicator(anchor.CFrame, true)
+				flushClientReplicator(getSuperFastScatterCFrame(curRoot.CFrame), true, 0, SERIAL_LEAP_STEP)
 			end
 		end
 	end
@@ -1284,9 +1301,8 @@ local function bindCharacter(character)
 	clearConns(state.charConnections)
 	state.lastSafeMapCFrame = nil
 	state.invisData.combatUntil = 0
-	state.invisData.hitLockUntil = 0
-	state.invisData.combatPulseReal = false
-	state.invisData.wasCombatSyncing = false
+	state.invisData.combatPhase = "idle"
+	state.invisData.phaseUntil = 0
 	state.invisData.lastScatterPos = nil
 
 	if not character then
@@ -1335,7 +1351,7 @@ local function bindCharacter(character)
 
 		local function onHitMarker()
 			if state.invisData.active and not state.isRunningSequence and not state.inFarHold and isInCombatSyncWindow() then
-				syncRealCombatWindow(0.20, 0.042)
+				syncRealCombatWindow(0.22)
 			end
 		end
 
@@ -1419,20 +1435,48 @@ trackConn(state.connections, RunService.Heartbeat:Connect(function()
 		pos = root.Position
 	end
 
-	-- Split-channel FE invisibility: replicator stays underground 100% of the time; combat keeps native HRP on surface
+	-- Serial-Leap FE Invisibility: server gets 42ms realCF (+1) hit bursts; other clients snap past realCF via +90 leap
 	if state.invisibleEnabled and state.invisData.active then
 		local invis = state.invisData
 		restoreDesyncedRoot()
+		ensureExclusiveReplication()
 		local realCF = root.CFrame
+		local now = os.clock()
 
 		if isInCombatSyncWindow() then
-			invis.savedCFrame = realCF
-			invis.wasCombatSyncing = true
-			keepReplicatorScattered(realCF, false, SUPER_FAST_REP_INTERVAL)
+			if invis.combatPhase == "real" then
+				if now < (invis.phaseUntil or 0) then
+					invis.savedCFrame = realCF
+				else
+					invis.combatPhase = "leap"
+					invis.phaseUntil = now + COMBAT_LEAP_HOLD
+					applyUndergroundLeap(root, realCF, true, SERIAL_LEAP_STEP, 0)
+				end
+			elseif invis.combatPhase == "leap" then
+				if now < (invis.phaseUntil or 0) then
+					applyUndergroundLeap(root, realCF, false, 1, IDLE_UNDERGROUND_INTERVAL)
+				else
+					invis.combatPhase = "real"
+					invis.phaseUntil = now + COMBAT_REAL_HOLD
+					invis.savedCFrame = realCF
+					flushClientReplicator(realCF, true, 0, 1)
+				end
+			else
+				invis.combatPhase = "real"
+				invis.phaseUntil = now + COMBAT_REAL_HOLD
+				invis.savedCFrame = realCF
+				flushClientReplicator(realCF, true, 0, 1)
+			end
 		else
-			local forceFlush = invis.wasCombatSyncing == true
-			invis.wasCombatSyncing = false
-			applySuperFastScatter(root, realCF, forceFlush, SUPER_FAST_REP_INTERVAL)
+			if invis.combatPhase == "real" then
+				invis.combatPhase = "idle"
+				invis.phaseUntil = 0
+				applyUndergroundLeap(root, realCF, true, SERIAL_LEAP_STEP, 0)
+			else
+				invis.combatPhase = "idle"
+				invis.phaseUntil = 0
+				applyUndergroundLeap(root, realCF, false, 1, IDLE_UNDERGROUND_INTERVAL)
+			end
 		end
 	end
 end))
@@ -1541,8 +1585,12 @@ MainSection:Toggle({
 				end
 			end
 			if state.invisibleEnabled then
-				local anchor = ensureHiddenAnchor()
-				setReplicationRoot(anchor)
+				syncSerialFromReplication()
+				setReplicationRoot(nil)
+				local _, _, curRoot = getCharacterParts()
+				if curRoot then
+					flushClientReplicator(getSuperFastScatterCFrame(curRoot.CFrame), true, 0, SERIAL_LEAP_STEP)
+				end
 			end
 			notify("Toji Farm", "Disabled.", 2, "info")
 		end
@@ -1551,7 +1599,7 @@ MainSection:Toggle({
 
 InvisibleToggle = MainSection:Toggle({
 	Title = "Invisible",
-	Desc = "Split-channel FE invisibility (replicator stays underground) + hide VFX & name",
+	Desc = "Serial-Leap FE invisibility (hits & skills land, hidden from others)",
 	Value = false,
 	Callback = function(enabled)
 		setInvisible(enabled == true, false)
