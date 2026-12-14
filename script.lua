@@ -423,12 +423,7 @@ local function bindRenderRestore()
 	end
 end
 
-local function applySuperFastScatter(root, realCF, forceFlush, repInterval)
-	local invis = state.invisData
-	invis.savedCFrame = realCF
-	invis.savedLinearVel = root.AssemblyLinearVelocity
-	invis.savedAngularVel = root.AssemblyAngularVelocity
-
+local function keepReplicatorScattered(realCF, forceFlush, repInterval)
 	local scatterCF = getSuperFastScatterCFrame(realCF)
 	local anchor = ensureHiddenAnchor()
 	anchor.CFrame = scatterCF
@@ -438,6 +433,16 @@ local function applySuperFastScatter(root, realCF, forceFlush, repInterval)
 	end
 
 	flushClientReplicator(scatterCF, forceFlush, repInterval or SUPER_FAST_REP_INTERVAL)
+	return scatterCF
+end
+
+local function applySuperFastScatter(root, realCF, forceFlush, repInterval)
+	local invis = state.invisData
+	invis.savedCFrame = realCF
+	invis.savedLinearVel = root.AssemblyLinearVelocity
+	invis.savedAngularVel = root.AssemblyAngularVelocity
+
+	local scatterCF = keepReplicatorScattered(realCF, forceFlush, repInterval)
 
 	invis.desynced = true
 	invis.lastScatterPos = scatterCF.Position
@@ -764,11 +769,8 @@ local function syncRealCombatWindow(duration, hitLockDuration)
 	restoreDesyncedRoot()
 	local _, _, root = getCharacterParts()
 	if root and root.Parent then
-		if GameRefs.Replication and GameRefs.Replication.characterRoot ~= root then
-			setReplicationRoot(root)
-		end
 		invis.savedCFrame = root.CFrame
-		flushClientReplicator(root.CFrame, true)
+		keepReplicatorScattered(root.CFrame, false, SUPER_FAST_REP_INTERVAL)
 	end
 end
 
@@ -876,9 +878,8 @@ if GameRefs.AbilityController and type(GameRefs.AbilityController.ActivateAbilit
 			restoreDesyncedRoot()
 			local _, _, root = getCharacterParts()
 			if root and root.Parent then
-				setReplicationRoot(root)
 				invis.savedCFrame = root.CFrame
-				flushClientReplicator(root.CFrame, true)
+				keepReplicatorScattered(root.CFrame, false, SUPER_FAST_REP_INTERVAL)
 			end
 		end
 
@@ -887,10 +888,11 @@ if GameRefs.AbilityController and type(GameRefs.AbilityController.ActivateAbilit
 			local activated = results[1] == true or (self and self.CastingAbility ~= nil and self.CastingAbility ~= false)
 			if activated then
 				syncRealCombatWindow(0.95)
-			elseif not isInCombatSyncWindow() then
-				local anchor = ensureHiddenAnchor()
-				setReplicationRoot(anchor)
-				flushClientReplicator(anchor.CFrame, true)
+			else
+				local _, _, curRoot = getCharacterParts()
+				if curRoot and curRoot.Parent then
+					keepReplicatorScattered(curRoot.CFrame, false, SUPER_FAST_REP_INTERVAL)
+				end
 			end
 		end
 		return table.unpack(results, 1, results.n)
@@ -1417,31 +1419,16 @@ trackConn(state.connections, RunService.Heartbeat:Connect(function()
 		pos = root.Position
 	end
 
-	-- Super-fast teleport desync: idle scatters 100% underground; combat pulses real hit frames <-> super-fast scatter
+	-- Split-channel FE invisibility: replicator stays underground 100% of the time; combat keeps native HRP on surface
 	if state.invisibleEnabled and state.invisData.active then
 		local invis = state.invisData
 		restoreDesyncedRoot()
 		local realCF = root.CFrame
 
 		if isInCombatSyncWindow() then
-			local now = os.clock()
-			local wantRealPulse = now < (invis.hitLockUntil or 0)
-			if not wantRealPulse then
-				invis.combatPulseReal = not invis.combatPulseReal
-				wantRealPulse = invis.combatPulseReal
-			end
-
-			if wantRealPulse then
-				if GameRefs.Replication and GameRefs.Replication.characterRoot ~= root then
-					setReplicationRoot(root)
-				end
-				invis.savedCFrame = realCF
-				invis.wasCombatSyncing = true
-				flushClientReplicator(realCF, true)
-			else
-				invis.wasCombatSyncing = true
-				applySuperFastScatter(root, realCF, true, SUPER_FAST_REP_INTERVAL)
-			end
+			invis.savedCFrame = realCF
+			invis.wasCombatSyncing = true
+			keepReplicatorScattered(realCF, false, SUPER_FAST_REP_INTERVAL)
 		else
 			local forceFlush = invis.wasCombatSyncing == true
 			invis.wasCombatSyncing = false
@@ -1564,7 +1551,7 @@ MainSection:Toggle({
 
 InvisibleToggle = MainSection:Toggle({
 	Title = "Invisible",
-	Desc = "Super-fast FE teleport desync + hide character, VFX & name",
+	Desc = "Split-channel FE invisibility (replicator stays underground) + hide VFX & name",
 	Value = false,
 	Callback = function(enabled)
 		setInvisible(enabled == true, false)
